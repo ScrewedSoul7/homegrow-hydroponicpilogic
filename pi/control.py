@@ -3,40 +3,53 @@ from __future__ import annotations
 import time
 
 from config import (
-    FAN_GPIO_PINS,
+    FAN_OFF_DUTY,
     FAN_OFF_TEMP_F,
+    FAN_ON_DUTY,
     FAN_ON_TEMP_F,
-    FAN_RELAY_ACTIVE_HIGH,
+    FAN_PWM_CHANNELS,
+    FAN_PWM_FREQ_HZ,
     FAN_STALE_READING_S,
 )
 
 
-_UNSET = object()
-
-
 class FanController:
-    def __init__(self, basin_id: str, pin: int | None | object = _UNSET, active_high: bool = FAN_RELAY_ACTIVE_HIGH):
+    def __init__(self, basin_id: str, channel: tuple[int, int] | None = None):
         self.basin_id = basin_id
-        self.pin = FAN_GPIO_PINS.get(basin_id) if pin is _UNSET else pin
-        self.active_high = active_high
+        self.channel = FAN_PWM_CHANNELS.get(basin_id) if channel is None else channel
         self.fan_on = False
         self._device = None
         self._last_trusted_at: float | None = None
         self._failsafe_announced = False
 
-    def _get_device(self):
-        if self._device is None and self.pin is not None:
-            from gpiozero import DigitalOutputDevice
+    def _duty(self) -> float:
+        return FAN_ON_DUTY if self.fan_on else FAN_OFF_DUTY
 
-            self._device = DigitalOutputDevice(
-                self.pin, active_high=self.active_high, initial_value=self.fan_on
-            )
+    def _get_device(self):
+        if self._device is None and self.channel is not None:
+            from rpi_hardware_pwm import HardwarePWM
+
+            chip, pwm_channel = self.channel
+            device = HardwarePWM(pwm_channel=pwm_channel, hz=FAN_PWM_FREQ_HZ, chip=chip)
+            device.start(self._duty())
+            self._device = device
         return self._device
 
     def _apply(self) -> None:
         device = self._get_device()
         if device is not None:
-            device.value = int(self.fan_on)
+            device.change_duty_cycle(self._duty())
+
+    def close(self) -> None:
+        # Park at the off duty before releasing the channel. Safe to call twice.
+        device, self._device = self._device, None
+        if device is None:
+            return
+        try:
+            device.change_duty_cycle(FAN_OFF_DUTY)
+            device.stop()
+        except Exception as exc:
+            print(f"[fan] {self.basin_id}: could not release PWM channel ({exc})")
 
     def _set(self, fan_on: bool, reason: str) -> None:
         if fan_on != self.fan_on:

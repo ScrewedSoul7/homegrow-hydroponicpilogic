@@ -6,8 +6,8 @@ Requires=bluetooth.target
 [Service]
 Type=simple
 User=pi
-WorkingDirectory=/home/pi/HydroponicPiLogic/pi
-ExecStart=/home/pi/HydroponicPiLogic/pi/.venv/bin/python ble_server.py
+WorkingDirectory=/home/pi/homegrow-hydroponicpilogic/pi
+ExecStart=/home/pi/homegrow-hydroponicpilogic/pi/.venv/bin/python ble_server.py
 Restart=always
 RestartSec=5
 Nice=0
