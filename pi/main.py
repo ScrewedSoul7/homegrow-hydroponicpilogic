@@ -64,10 +64,12 @@ EXG_DROP_LIMIT = 0.03
 CAMERA_INTERVAL_SEC = float(os.environ.get("HYDRO_CAMERA_INTERVAL_SEC", "15"))
 REFILL_POLL_SEC = 10.0
 
-# Water refill valve settings (BCM pins)
-SENSOR_PIN = 11
+# Water refill valve settings (BCM pins). The float switch has no pin here: the refill loop
+# reads the WaterLevelSensor main() builds (config.WATER_LEVEL_GPIO_PIN, BCM 17).
 VALVE_PIN = 10
-RELAY_ACTIVE_HIGH = False
+# The DFR0457 is a MOSFET driven straight off the gate: active HIGH. False would invert it, so
+# "off" (including close_safely() on shutdown) would drive the pin high and OPEN the valve.
+RELAY_ACTIVE_HIGH = True
 SENSOR_DEBOUNCE_SEC = 2.0
 OVERFILL_BUFFER_SEC = 5.0
 MAX_REFILL_TIMEOUT_SEC = 45.0
@@ -78,8 +80,8 @@ _cv_warned = False
 
 
 class ValveRefillController:
-    def __init__(self) -> None:
-        self.level_sensor = None
+    def __init__(self, level_sensor=None) -> None:
+        self.level_sensor = level_sensor
         self.valve_relay = None
         self.last_refill_time = 0.0
         self._initialized = False
@@ -91,9 +93,8 @@ class ValveRefillController:
         self._initialized = True
 
         try:
-            from gpiozero import InputDevice, OutputDevice
+            from gpiozero import OutputDevice
 
-            self.level_sensor = InputDevice(SENSOR_PIN, pull_up=False)
             self.valve_relay = OutputDevice(
                 VALVE_PIN,
                 active_high=RELAY_ACTIVE_HIGH,
@@ -106,6 +107,10 @@ class ValveRefillController:
             self._available = False
             return False
 
+    def _water_present(self) -> bool:
+        # Raises if the sensor can't be read; the caller treats that as "don't open the valve".
+        return self.level_sensor.read().value >= 0.5
+
     def check_and_refill_water(self, stop_event: threading.Event | None = None) -> tuple[bool, float]:
         if not self._ensure_devices() or self.level_sensor is None or self.valve_relay is None:
             return False, 0.0
@@ -114,7 +119,7 @@ class ValveRefillController:
             for _ in range(4):
                 if stop_event is not None and stop_event.is_set():
                     return False, 0.0
-                if self.level_sensor.is_active:
+                if self._water_present():
                     return False, 0.0
                 if stop_event is not None:
                     stop_event.wait(SENSOR_DEBOUNCE_SEC / 4.0)
@@ -132,7 +137,7 @@ class ValveRefillController:
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Water low, opening valve")
             self.valve_relay.on()
 
-            while not self.level_sensor.is_active:
+            while not self._water_present():
                 if stop_event is not None and stop_event.is_set():
                     break
                 if (time.time() - start_time) >= MAX_REFILL_TIMEOUT_SEC:
@@ -337,9 +342,9 @@ def run_camera_capture(stop_event: threading.Event | None = None) -> dict | None
 
 
 class CameraAndValveWorker:
-    def __init__(self, stop_event: threading.Event) -> None:
+    def __init__(self, stop_event: threading.Event, level_sensor=None) -> None:
         self.stop_event = stop_event
-        self.valve = ValveRefillController()
+        self.valve = ValveRefillController(level_sensor=level_sensor)
         self.initial_capture_done = threading.Event()
         self._lock = threading.Lock()
         self._latest_cv_fields: dict | None = None
@@ -390,19 +395,36 @@ class CameraAndValveWorker:
             self.stop_event.wait(REFILL_POLL_SEC)
 
 
+def _construct(cls, *args):
+    try:
+        return cls(*args)
+    except Exception as exc:
+        label = f"{cls.__name__} ({args[0]})" if args else cls.__name__
+        print(f"[startup] could not construct {label}: {exc}")
+        return None
+
+
 def build_sensors():
-    master = [ECSensor(), PHSensor(), WaterLevelSensor()]
+    master = [s for s in (_construct(cls) for cls in (ECSensor, PHSensor, WaterLevelSensor)) if s]
     per_basin = {
         basin_id: [
-            TemperatureSensor(basin_id),
-            WaterTempSensor(basin_id),
-            HumiditySensor(basin_id),
-            CO2Sensor(basin_id),
-            LightSensor(basin_id),
+            s
+            for s in (
+                _construct(cls, basin_id)
+                for cls in (TemperatureSensor, WaterTempSensor, HumiditySensor, CO2Sensor, LightSensor)
+            )
+            if s
         ]
         for basin_id in BASIN_IDS
     }
     return master, per_basin
+
+
+def _safe_insert_fault(conn, basin_id: str, sensor_name: str, value: float | None, reason: str, ts: float) -> None:
+    try:
+        db.insert_fault(conn, basin_id, sensor_name, value, reason, ts=ts)
+    except Exception as exc:
+        print(f"[db] could not log fault for {sensor_name} ({basin_id}): {exc}")
 
 
 def _read_trusted(conn, validity, sensor) -> float | None:
@@ -413,7 +435,7 @@ def _read_trusted(conn, validity, sensor) -> float | None:
         return None
     except Exception as exc:
         print(f"[sensor error] {sensor.name} ({sensor.basin_id}): {exc}")
-        db.insert_fault(conn, sensor.basin_id, sensor.name, None, f"read error: {exc}", ts=ts)
+        _safe_insert_fault(conn, sensor.basin_id, sensor.name, None, f"read error: {exc}", ts=ts)
         return None
 
     if (
@@ -425,14 +447,14 @@ def _read_trusted(conn, validity, sensor) -> float | None:
     ):
         bad_val = None if reading is None or isinstance(reading.value, bool) else reading.value
         print(f"[invalid] {sensor.name} ({sensor.basin_id}): invalid reading ({bad_val})")
-        db.insert_fault(conn, sensor.basin_id, sensor.name, None, "null or non-finite reading", ts=ts)
+        _safe_insert_fault(conn, sensor.basin_id, sensor.name, None, "null or non-finite reading", ts=ts)
         return None
 
     value = float(reading.value)
     reason = validity.check(reading.basin_id, reading.sensor, value, ts)
     if reason:
         print(f"[invalid] {reading.sensor} ({reading.basin_id}): {reason}")
-        db.insert_fault(conn, reading.basin_id, reading.sensor, value, reason, ts=ts)
+        _safe_insert_fault(conn, reading.basin_id, reading.sensor, value, reason, ts=ts)
         return None
     return value
 
@@ -450,7 +472,7 @@ def read_all(conn, master_sensors, per_basin_sensors, fan_controllers, validity)
             fan_controllers[basin_id].update(values.get("temperature"))
         except Exception as exc:
             if basin_id not in _fan_error_logged:
-                print(f"[fan] {basin_id}: GPIO unavailable ({exc})")
+                print(f"[fan] {basin_id}: PWM fan output unavailable ({exc})")
                 _fan_error_logged.add(basin_id)
 
         db.insert_cycle(conn, basin_id, values, ts=cycle_ts)
@@ -489,7 +511,10 @@ def main():
     fan_controllers = {basin_id: FanController(basin_id) for basin_id in BASIN_IDS}
     validity = ValidityTracker()
 
-    camera_worker = CameraAndValveWorker(stop_event)
+    level_sensor = next((s for s in master_sensors if s.name == "water_level"), None)
+    if level_sensor is None:
+        print("[valve] no water-level sensor; refill loop disabled")
+    camera_worker = CameraAndValveWorker(stop_event, level_sensor=level_sensor)
     camera_worker.start()
 
     last_sync: float | None = None
@@ -499,14 +524,20 @@ def main():
         while not stop_event.is_set():
             loop_start = time.monotonic()
 
-            read_all(conn, master_sensors, per_basin_sensors, fan_controllers, validity)
+            try:
+                read_all(conn, master_sensors, per_basin_sensors, fan_controllers, validity)
+            except Exception as exc:
+                print(f"[error] read cycle failed: {exc}")
 
             if first_cycle:
                 camera_worker.initial_capture_done.wait(timeout=6.0)
                 first_cycle = False
 
             if last_sync is None or time.monotonic() - last_sync >= SYNC_INTERVAL_S:
-                sync_pending(conn, extra_fields=camera_worker.latest_supabase_fields())
+                try:
+                    sync_pending(conn, extra_fields=camera_worker.latest_supabase_fields())
+                except Exception as exc:
+                    print(f"[error] sync failed: {exc}")
                 last_sync = time.monotonic()
 
             elapsed = time.monotonic() - loop_start
@@ -519,6 +550,7 @@ def main():
             try:
                 if controller._device is not None:
                     controller._set(False, "shutdown")
+                controller.close()
             except Exception:
                 pass
         conn.close()

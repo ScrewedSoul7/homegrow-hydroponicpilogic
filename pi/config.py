@@ -37,8 +37,31 @@ STUCK_VALUE_DECIMALS = 4
 # Fan control
 FAN_ON_TEMP_F = 75.0
 FAN_OFF_TEMP_F = 75.0
-FAN_GPIO_PINS: dict[str, int] = {"basin_1": 27}
-FAN_RELAY_ACTIVE_HIGH = True
+# Fans are driven on their blue PWM wire (12V always on). Needs hardware PWM:
+# add `dtoverlay=pwm` to /boot/firmware/config.txt and reboot once.
+FAN_PWM_GPIO = 18
+FAN_PWM_FREQ_HZ = 25_000
+# Inverted on this build (bench-tested 2026-12-07): pin held low runs the fans, high stops them.
+FAN_ON_DUTY = 0.0
+FAN_OFF_DUTY = 100.0
+
+
+def _pwm_chip_and_channel(gpio: int) -> tuple[int, int]:
+    # Pi 4: pwmchip0, GPIO 12/18 -> ch 0, 13/19 -> ch 1. Pi 5: pwmchip2, 12/13/18/19 -> ch 0-3.
+    try:
+        model = Path("/proc/device-tree/model").read_text(errors="ignore")
+    except OSError:
+        model = ""
+    if "Raspberry Pi 5" in model:
+        chip, channels = 2, {12: 0, 13: 1, 18: 2, 19: 3}
+    else:
+        chip, channels = 0, {12: 0, 18: 0, 13: 1, 19: 1}
+    chip = int(os.environ.get("HYDRO_FAN_PWM_CHIP", chip))
+    channel = int(os.environ.get("HYDRO_FAN_PWM_CHANNEL", channels.get(gpio, 0)))
+    return chip, channel
+
+
+FAN_PWM_CHANNELS: dict[str, tuple[int, int]] = {"basin_1": _pwm_chip_and_channel(FAN_PWM_GPIO)}
 FAN_STALE_READING_S = 600
 
 # ADS1115 ADC and pH probe

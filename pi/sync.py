@@ -11,7 +11,9 @@ from config import (
 )
 
 _client = None
-_auto_id = False
+# How row ids are chosen: "explicit" sends the local SQLite id; "auto" lets Supabase assign one
+# (after a collision); "max_offset" uses remote max(id)+1 (when the id column has no default).
+_id_mode = "explicit"
 _skip_extra = False
 
 
@@ -26,6 +28,13 @@ def get_client():
     return _client
 
 
+def _next_remote_id_base(client) -> int:
+    top = client.table(SUPABASE_READINGS_TABLE).select("id").order("id", desc=True).limit(1).execute()
+    if top.data and top.data[0].get("id") is not None:
+        return int(top.data[0]["id"])
+    return 0
+
+
 def _build_records(readings: list[sqlite3.Row], extra_fields: dict | None) -> list[dict]:
     records = []
     total = len(readings)
@@ -38,7 +47,7 @@ def _build_records(readings: list[sqlite3.Row], extra_fields: dict | None) -> li
         if not has_sensor_data and not has_extra:
             continue
 
-        if _auto_id:
+        if _id_mode != "explicit":
             rec.pop("id", None)
 
         if extra_fields:
@@ -53,7 +62,7 @@ def _build_records(readings: list[sqlite3.Row], extra_fields: dict | None) -> li
 
 
 def send_batch(readings: list[sqlite3.Row], extra_fields: dict | None = None) -> bool:
-    global _auto_id, _skip_extra
+    global _id_mode, _skip_extra
 
     active_extra = None if _skip_extra else extra_fields
     records = _build_records(readings, active_extra)
@@ -66,8 +75,12 @@ def send_batch(readings: list[sqlite3.Row], extra_fields: dict | None = None) ->
         print(f"[sync] client unavailable: {exc}")
         return False
 
-    for _ in range(3):
+    for _ in range(4):
         try:
+            if _id_mode == "max_offset":
+                base = _next_remote_id_base(client)
+                for offset, rec in enumerate(records, start=1):
+                    rec["id"] = base + offset
             response = client.table(SUPABASE_READINGS_TABLE).insert(records).execute()
             return len(response.data or []) == len(records)
         except Exception as exc:
@@ -79,9 +92,17 @@ def send_batch(readings: list[sqlite3.Row], extra_fields: dict | None = None) ->
                 if not records:
                     return True
                 continue
-            if not _auto_id and ("23505" in err or "duplicate key" in err):
-                _auto_id = True
+            is_collision = "23505" in err or "duplicate key" in err
+            if _id_mode == "explicit" and is_collision:
+                print("[sync] local id already exists in Supabase; switching to remote auto-id")
+                _id_mode = "auto"
                 records = _build_records(readings, active_extra)
+                continue
+            if _id_mode == "auto" and ("23502" in err or ("null value" in err and '"id"' in err)):
+                print("[sync] remote id column has no default; switching to max(id)+1")
+                _id_mode = "max_offset"
+                continue
+            if _id_mode == "max_offset" and is_collision:
                 continue
             print(f"[sync] insert failed: {exc}")
             return False

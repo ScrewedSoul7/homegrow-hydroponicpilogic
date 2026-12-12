@@ -1,5 +1,6 @@
 smbus2
 gpiozero
+rpi-hardware-pwm>=0.2.2
 supabase
 python-dotenv
 bless
