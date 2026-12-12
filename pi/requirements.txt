@@ -1,0 +1,7 @@
+smbus2
+gpiozero
+supabase
+python-dotenv
+bless
+opencv-python-headless
+numpy

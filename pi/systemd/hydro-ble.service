@@ -1,0 +1,20 @@
+[Unit]
+Description=Hydroponic BLE history server
+After=bluetooth.target
+Requires=bluetooth.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/HydroponicPiLogic/pi
+ExecStart=/home/pi/HydroponicPiLogic/pi/.venv/bin/python ble_server.py
+Restart=always
+RestartSec=5
+Nice=0
+CPUQuota=25%
+MemoryMax=100M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
